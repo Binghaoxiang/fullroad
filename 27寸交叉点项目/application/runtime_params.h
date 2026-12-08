@@ -35,12 +35,15 @@ typedef struct {
 void runtime_params_init(void);
 const RuntimeParams *runtime_params_get(void);
 void runtime_params_poll(void);
+/* Volatile, leased diagnostic subscription; never changes product parameters. */
+uint8_t runtime_params_diagnostic_target(uint8_t *edge, uint8_t *segment);
 void runtime_params_encode(uint8_t *out);
 /* Calibration must observe the exact same filtered centroid estimator used by
  * product geometry and the UI.  Calibrating candidate peaks and later mapping
  * filtered centroids creates a deterministic per-edge offset. */
 void runtime_params_calibration_update(const Centroids *centroids);
 float runtime_params_map_edge(uint8_t edge, float sensor_position);
+float runtime_params_map_edge_for_angle(uint8_t edge, float sensor_position, uint8_t use_product_map);
 uint8_t runtime_params_take_algorithm_reset(void);
 
 #endif

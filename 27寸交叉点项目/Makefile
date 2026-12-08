@@ -22,7 +22,7 @@ TARGET = screen_ctrl_ultra
 # debug build?
 DEBUG = 1
 # optimization
-OPT = -Og
+OPT = -O2
 
 
 #######################################
@@ -72,6 +72,8 @@ application/bsp/bsp_adc.c \
 application/bsp/bsp_can.c \
 application/bsp/bsp_tim.c \
 application/bsp/bsp_uart.c \
+application/algorithm/incidence.c \
+application/algorithm/direct_pair.c \
 application/algorithm/centroid.c \
 application/algorithm/candidate.c \
 application/algorithm/select.c \
@@ -85,6 +87,7 @@ application/protocol/frame.c \
 application/app_core.c \
 application/runtime_params.c \
 application/board_map.c \
+application/fast_path.c \
 application/bsp/bsp_sensor.c
 
 # ASM sources

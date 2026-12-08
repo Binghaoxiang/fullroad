@@ -1,12 +1,72 @@
 // bsp_adc.c
 #include "bsp_adc.h"
 #include "adc.h"
+#include "config.h"
 
 extern ADC_HandleTypeDef hadc1;
 extern ADC_HandleTypeDef hadc2;
 
 static uint8_t adc_fast_ok = 0;
 volatile uint32_t bsp_adc_timeout_count = 0;
+
+/* TIM6 is otherwise unused. DMA1 channel1 remains USART2 TX; channel2 and
+ * DMAMUX1 channel1 belong exclusively to this ADC2 regular-conversion burst.
+ * Direct register operation avoids per-sample HAL calls and IRQ timing jitter. */
+uint32_t bsp_adc2_sample_ticks(uint32_t frequency_hz)
+{
+    uint32_t rate = frequency_hz * DEMOD_POINTS_PER_CYCLE;
+    if (!rate) return 0;
+    uint32_t ticks = (SystemCoreClock + rate/2u) / rate;
+    if (ticks < 80u || ticks > 65536u) return 0;
+    __HAL_RCC_TIM6_CLK_ENABLE();
+    TIM6->CR1 = 0; TIM6->CR2 = 0;
+    TIM6->PSC = 0; TIM6->ARR = ticks-1u;
+    TIM6->CNT = 0; TIM6->EGR = TIM_EGR_UG; TIM6->SR = 0;
+    TIM6->CR2 = TIM_TRGO_UPDATE;
+    return ticks;
+}
+
+uint8_t bsp_adc2_read_window(uint16_t *samples, uint16_t count)
+{
+    if (!adc_fast_ok || !samples || !count || (ADC2->CR & ADC_CR_ADSTART)) return 0;
+    uint32_t saved = ADC2->CFGR;
+    TIM6->CR1 = 0;
+    TIM6->CR2 = 0; TIM6->CNT = 0; TIM6->EGR = TIM_EGR_UG; TIM6->SR = 0;
+    TIM6->CR2 = TIM_TRGO_UPDATE;
+    DMA1_Channel2->CCR = 0;
+    DMA1->IFCR = DMA_IFCR_CGIF2;
+    DMAMUX1_Channel1->CCR = DMA_REQUEST_ADC2;
+    DMA1_Channel2->CPAR = (uint32_t)&ADC2->DR;
+    DMA1_Channel2->CMAR = (uint32_t)samples;
+    DMA1_Channel2->CNDTR = count;
+    DMA1_Channel2->CCR = DMA_CCR_MINC | DMA_CCR_PSIZE_0 |
+                         DMA_CCR_MSIZE_0 | DMA_CCR_PL | DMA_CCR_EN;
+    ADC2->ISR = ADC_ISR_EOC | ADC_ISR_EOS | ADC_ISR_OVR;
+    ADC2->CFGR = (saved & ~(ADC_CFGR_EXTSEL | ADC_CFGR_EXTEN |
+                            ADC_CFGR_CONT | ADC_CFGR_DMAEN | ADC_CFGR_DMACFG)) |
+                 (ADC_EXTERNALTRIG_T6_TRGO & ADC_CFGR_EXTSEL) |
+                 ADC_CFGR_EXTEN_0 | ADC_CFGR_DMAEN | ADC_CFGR_DMACFG | ADC_CFGR_OVRMOD;
+    ADC2->CR |= ADC_CR_ADSTART;
+    __DMB();
+    TIM6->CR1 = TIM_CR1_CEN;
+    uint32_t start = DWT->CYCCNT;
+    uint32_t limit = SystemCoreClock / 1000u; /* 1ms: >4-cycle window */
+    while (DMA1_Channel2->CNDTR && !(DMA1->ISR & DMA_ISR_TEIF2) &&
+           DWT->CYCCNT-start < limit) { }
+    uint8_t ok = DMA1_Channel2->CNDTR == 0u && !(DMA1->ISR & DMA_ISR_TEIF2);
+    TIM6->CR1 = 0;
+    if (ADC2->CR & ADC_CR_ADSTART) ADC2->CR |= ADC_CR_ADSTP;
+    start = DWT->CYCCNT;
+    while ((ADC2->CR & ADC_CR_ADSTP) && DWT->CYCCNT-start < limit) { }
+    DMA1_Channel2->CCR = 0;
+    DMA1->IFCR = DMA_IFCR_CGIF2;
+    if (ADC2->CR & (ADC_CR_ADSTART | ADC_CR_ADSTP)) ok = 0;
+    else ADC2->CFGR = saved;
+    ADC2->ISR = ADC_ISR_EOC | ADC_ISR_EOS | ADC_ISR_OVR;
+    __DMB();
+    if (!ok) bsp_adc_timeout_count++;
+    return ok;
+}
 
 static uint8_t adc_enable(ADC_TypeDef *adc)
 {

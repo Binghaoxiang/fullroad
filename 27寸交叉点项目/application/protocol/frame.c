@@ -5,16 +5,21 @@
 #include "config.h"
 #include "runtime_params.h"
 #include "can_proto.h"
+#include "board_map.h"
 #include <math.h>
 
 static uint16_t crc16_ccitt(const uint8_t *data, uint16_t len)
 {
+    /* CCITT-FALSE, two nibble lookups per byte; same wire checksum. */
+    static const uint16_t table[16] = {
+        0x0000,0x1021,0x2042,0x3063,0x4084,0x50A5,0x60C6,0x70E7,
+        0x8108,0x9129,0xA14A,0xB16B,0xC18C,0xD1AD,0xE1CE,0xF1EF
+    };
     uint16_t crc = 0xFFFFu;
-    for (uint16_t i = 0; i < len; i++) {
-        crc ^= (uint16_t)data[i] << 8;
-        for (uint8_t b = 0; b < 8; b++)
-            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u)
-                                  : (uint16_t)(crc << 1);
+    while (len--) {
+        crc ^= (uint16_t)*data++ << 8;
+        crc = (uint16_t)((crc << 4) ^ table[crc >> 12]);
+        crc = (uint16_t)((crc << 4) ^ table[crc >> 12]);
     }
     return crc;
 }
@@ -29,6 +34,34 @@ static void put_u32(uint8_t *buf, int *idx, uint32_t v)
 {
     memcpy(&buf[*idx], &v, 4);
     *idx += 4;
+}
+
+void frame_send_fast_position(Position *p, const PositionDebug *dbg,
+                              uint32_t sequence, uint32_t tick_ms)
+{
+#if MCU_IS_MASTER && DEBUG_UI_STREAM && FAST_POSITION_ENABLE
+    uint32_t start = can_proto_timing_cycles();
+    uint8_t buf[38] = {0xAAu, 0x58u, 1u, 30u};
+    int idx = 4;
+    uint8_t flags = (p->valid ? 1u : 0u) | ((dbg && dbg->cross_source == 2u) ? 2u : 0u);
+    put_u32(buf, &idx, sequence); put_u32(buf, &idx, tick_ms);
+    memcpy(&buf[idx], &p->x, 4); idx += 4;
+    memcpy(&buf[idx], &p->y, 4); idx += 4;
+    buf[idx++] = flags;
+    put_u32(buf, &idx, can_proto_get_timing()->stage_us[7]);
+    UartOutputTiming previous;
+    bsp_uart_get_output_timing(&previous);
+    put_u32(buf, &idx, previous.sequence);
+    put_u32(buf, &idx, previous.elapsed_us);
+    buf[idx++] = (uint8_t)previous.flags;
+    uint16_t crc = crc16_ccitt(&buf[2], (uint16_t)(idx - 2));
+    put_u16(buf, &idx, crc);
+    buf[idx++] = FRAME_FOOTER_0; buf[idx++] = FRAME_FOOTER_1;
+    bsp_uart_submit_position(buf, (uint8_t)idx, sequence, can_proto_timing_get_origin(),
+                             flags, can_proto_timing_elapsed(start));
+#else
+    (void)p; (void)dbg; (void)sequence; (void)tick_ms;
+#endif
 }
 
 void frame_send_position(Position *p)
@@ -237,7 +270,14 @@ void frame_send_diagnostic(uint16_t *processed[8], const uint16_t *edge_len,
                            const SelectionResult *selection,
                            uint32_t sequence, uint32_t tick_ms)
 {
+#if MCU_IS_MASTER
     static uint8_t buf[FRAME_DIAG_MAX_LEN];
+#if MCU_IS_MASTER && FAST_POSITION_ENABLE
+    if (!bsp_uart_diagnostic_available()) return;
+#endif
+#if MCU_IS_MASTER
+    uint32_t pack_start = can_proto_timing_cycles();
+#endif
     uint8_t order[EDGE_COUNT] = {
         EDGE_UP, EDGE_DOWN, EDGE_LEFT, EDGE_RIGHT,
         EDGE_IN_UP, EDGE_IN_DOWN, EDGE_IN_LEFT, EDGE_IN_RIGHT
@@ -250,13 +290,16 @@ void frame_send_diagnostic(uint16_t *processed[8], const uint16_t *edge_len,
     int idx = 0;
 
     for (uint8_t j = 0; j < EDGE_COUNT; j++) points += edge_len[order[j]];
-    uint16_t payload_len = (uint16_t)(points * 2u +
+    const CanBoardDiagnostic *observation = can_proto_get_board_diagnostic();
+    uint8_t observation_n = observation->requested ? observation->count : 0u;
+    uint16_t observation_bytes = 16u + 4u * observation_n;
+    uint16_t payload_len = (uint16_t)(DIRECT_PAIR_WIRE_BYTES + INCIDENCE_WIRE_BYTES + observation_bytes + points * 2u +
                            FRAME_DIAG_CENTROID_BYTES +
                            FRAME_DIAG_MAPPED_BYTES +
                            FRAME_DIAG_POSITION_BYTES +
                            FRAME_DIAG_DEBUG_BYTES +
                            FRAME_DIAG_CAND_BYTES +
-                           FRAME_DIAG_PARAM_BYTES);
+                           FRAME_DIAG_PARAM_BYTES + FRAME_DIAG_TIMING_BYTES);
 
     buf[idx++] = FRAME_DIAG_HEADER_0;
     buf[idx++] = FRAME_DIAG_HEADER_1;
@@ -287,7 +330,7 @@ void frame_send_diagnostic(uint16_t *processed[8], const uint16_t *edge_len,
         memcpy(&buf[idx], &cs[e]->peak, 4); idx += 4;
         buf[idx++] = cs[e]->valid;
     }
-    /* Exact per-edge millimetre coordinate consumed by vertical_axis_fuse().
+    /* Exact per-edge millimetre coordinate consumed by product geometry.
        The UI must display this value instead of rebuilding an obsolete
        independent calibration curve from raw nodes.  Invalid centroids use
        NaN, preserving the distinction from a legitimate zero coordinate. */
@@ -361,9 +404,90 @@ void frame_send_diagnostic(uint16_t *processed[8], const uint16_t *edge_len,
     runtime_params_encode(&buf[idx]);
     idx += FRAME_DIAG_PARAM_BYTES;
 
+    /* v5 timing extension; explicit encoding avoids C struct padding. */
+    buf[idx++] = 4; /* detailed timing + measured scan count/window */
+    buf[idx++] = TOTAL_MCU_COUNT;
+    buf[idx++] = MY_EDGE;
+    buf[idx++] = MY_SEGMENT;
+#if MCU_IS_MASTER
+    const CanCycleTiming *timing = can_proto_get_timing();
+    put_u32(buf, &idx, timing->period_us);
+    put_u32(buf, &idx, timing->local_scan_us);
+    put_u32(buf, &idx, timing->previous_pack_us); /* previous frame, explicit in UI */
+    put_u32(buf, &idx, huart2.Init.BaudRate);
+    for (uint8_t i = 0; i < CAN_TIMING_STAGES; i++)
+        put_u32(buf, &idx, timing->stage_us[i]);
+    UartOutputTiming output;
+    bsp_uart_get_output_timing(&output);
+    put_u32(buf, &idx, output.sequence);
+    put_u32(buf, &idx, output.elapsed_us);
+    put_u32(buf, &idx, output.flags);
+    put_u32(buf, &idx, output.pack_us);
+    put_u32(buf, &idx, output.start_us);
+    put_u32(buf, &idx, output.tx_us);
+    for (uint8_t i = 0; i < CAN_TIMING_FINE_STAGES; i++)
+        put_u32(buf, &idx, timing->fine_us[i]);
+    for (uint8_t e = 0; e < EDGE_COUNT; e++) {
+        for (uint8_t s = 0; s < board_edge_seg_total(e); s++) {
+            uint32_t first = timing->first_us[e][s];
+            uint32_t last = timing->complete_us[e][s];
+            buf[idx++] = e;
+            buf[idx++] = s;
+            buf[idx++] = (uint8_t)board_seg_sensors(e, s);
+            buf[idx++] = (first != UINT32_MAX ? 1u : 0u) |
+                         (last != UINT32_MAX ? 2u : 0u) |
+                         ((e == MY_EDGE && s == MY_SEGMENT) ? 4u : 0u) |
+                         (timing->acquire_us[e][s] != UINT32_MAX ? 8u : 0u) |
+                         (timing->board_phase_us[e][s][0] != UINT32_MAX ? 16u : 0u);
+            put_u32(buf, &idx, first);
+            put_u32(buf, &idx, last);
+            put_u32(buf, &idx, timing->acquire_us[e][s]);
+            for (uint8_t i = 0; i < CAN_BOARD_PHASES; i++)
+                put_u32(buf, &idx, timing->board_phase_us[e][s][i]);
+            memcpy(&buf[idx], timing->scan_meta[e][s], 4); idx += 4;
+        }
+    }
+#else
+    memset(&buf[idx], 0, FRAME_DIAG_TIMING_BYTES - 4);
+    idx += FRAME_DIAG_TIMING_BYTES - 4;
+#endif
+
+    /* Same acquisition cycle as the product waveforms above. Missing fragments
+       have explicit status; zero-filled arrays must never masquerade as dark. */
+    buf[idx++]=1u;
+    buf[idx++]=observation->requested ? observation->edge : 0xFFu;
+    buf[idx++]=observation->segment; buf[idx++]=observation_n;
+    put_u16(buf, &idx, observation->cycle);
+    uint8_t reversed=0u;
+    if ((observation->edge==EDGE_DOWN && REVERSE_EDGE_DOWN) ||
+        (observation->edge==EDGE_IN_DOWN && REVERSE_EDGE_IN_DOWN) ||
+        (observation->edge==EDGE_LEFT && REVERSE_EDGE_LEFT) ||
+        (observation->edge==EDGE_IN_LEFT && REVERSE_EDGE_IN_LEFT)) reversed=4u;
+    buf[idx++]=(observation->requested ? 1u : 0u) |
+               (observation->fragments==0x3Fu ? 2u : 0u) | reversed;
+    buf[idx++]=observation->mode;
+    memcpy(buf+idx, &observation->mask, 8); idx+=8;
+    for(uint8_t i=0;i<observation_n;i++)put_u16(buf,&idx,observation->before[i]);
+    for(uint8_t i=0;i<observation_n;i++)put_u16(buf,&idx,observation->after[i]);
+    /* New geometry and angle inversion share this frame's selected pairs.
+       Do not rerun selection at the slower diagnostic publishing rate. */
+    if(direct_pair_mode()) memcpy(buf+idx,direct_pair_incidence(),INCIDENCE_WIRE_BYTES);
+    else incidence_encode(buf+idx,c,can_proto_get_cycle_edge_mask());
+    idx+=INCIDENCE_WIRE_BYTES;
+    direct_pair_encode(buf+idx);idx+=DIRECT_PAIR_WIRE_BYTES;
     uint16_t crc = crc16_ccitt(&buf[2], (uint16_t)(idx - 2));
     put_u16(buf, &idx, crc);
     buf[idx++] = FRAME_FOOTER_0;
     buf[idx++] = FRAME_FOOTER_1;
+#if MCU_IS_MASTER
+    can_proto_timing_pack_done(pack_start);
+#if FAST_POSITION_ENABLE
+    bsp_uart_submit_diagnostic(buf, (uint16_t)idx, sequence);
+    return;
+#else
+    bsp_uart_track_frame(sequence, can_proto_timing_get_origin(), (p->valid ? 1u : 0u) | ((dbg && dbg->cross_source == 2u) ? 2u : 0u), can_proto_get_timing()->previous_pack_us);
+#endif
+#endif
     bsp_uart_send(buf, (uint16_t)idx);
+#endif
 }

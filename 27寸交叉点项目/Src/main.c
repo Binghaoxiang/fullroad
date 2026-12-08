@@ -47,6 +47,11 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+/* Emit the compiled identity in the VS Code build log. */
+#define BOARD_ID_STRING_INNER(x) #x
+#define BOARD_ID_STRING(x) BOARD_ID_STRING_INNER(x)
+#pragma message("BUILD ID: edge=" BOARD_ID_STRING(MY_EDGE) " segment=" BOARD_ID_STRING(MY_SEGMENT) " master=" BOARD_ID_STRING(MCU_IS_MASTER) " board_type=" BOARD_ID_STRING(BOARD_TYPE) " (0=30cm,1=35cm)")
+
 /* HSE 路径 PLLM: 使 PLL 输入与 HSI(/4=4MHz)一致, 目标 170MHz(见 SystemClock_Config)
    当前实物晶振 8MHz -> /2; 换晶振时先改 Inc/stm32g4xx_hal_conf.h 的 HSE_VALUE */
 #if BOARD_TRY_HSE
@@ -133,11 +138,10 @@ int main(void)
     uint16_t raw_len = 0;
     char boot_msg[64];
     for (uint8_t i = 0; i < EDGE_COUNT; i++) raw_len += board_edge_data_count(i);
-#if MCU_IS_MASTER
-    int n = snprintf(boot_msg, sizeof(boot_msg), "BOOT MASTER UP0 30 RAW=%u\r\n", (unsigned)raw_len);
-#else
-    int n = snprintf(boot_msg, sizeof(boot_msg), "BOOT SLAVE RAW=%u\r\n", (unsigned)raw_len);
-#endif
+    int n = snprintf(boot_msg, sizeof(boot_msg),
+        "BOOT E=%u S=%u M=%u N=%u RAW=%u\r\n",
+        (unsigned)MY_EDGE, (unsigned)MY_SEGMENT, (unsigned)MCU_IS_MASTER,
+        (unsigned)SEG_SENSOR_COUNT, (unsigned)raw_len);
     HAL_UART_Transmit(&huart2, (uint8_t *)boot_msg, (uint16_t)n, 100);
   }
 #if !TEST_FIXED_SENSOR

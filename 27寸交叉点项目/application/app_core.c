@@ -10,6 +10,7 @@
 #include "select.h"
 #include "centroid_filter.h"
 #include "position.h"
+#include "direct_pair.h"
 #include "kalman.h"
 #include "can_proto.h"
 #include "frame.h"
@@ -31,6 +32,7 @@ static SelectionResult product_selection;
 static PositionDebug product_debug;
 static float product_select_bias[4];
 static uint8_t last_centroid_filter_enable;
+static uint8_t last_position_mode=0xFFu;
 static uint16_t  master_peak_idx = 0xFFFF;
 static uint16_t  master_peak_val;
 static uint8_t   master_pulse_aligned;
@@ -50,14 +52,17 @@ typedef struct {
     float pending;
     uint8_t accepted_valid;
     uint8_t pending_count;
+    uint8_t misses;
 } WaveTrack;
 
 static WaveTrack wave_track[EDGE_COUNT];
-static uint16_t wave_sort[MAX_SENSORS_PER_EDGE];
+static uint16_t wave_sort[EDGE_SCRATCH_CAPACITY];
 /* Dense history for amplitude-only temporal smoothing.  Samples outside the
    current confirmed single lobe are cleared immediately, so this filter
    cannot leave a moving/vanished optical trail behind. */
+#if !LOW_LATENCY_ENABLE
 static uint16_t wave_temporal[FRAME_RAW_BYTES_MAX / sizeof(uint16_t)];
+#endif
 
 static void wave_sort_u16(uint16_t *v, uint16_t n)
 {
@@ -69,41 +74,86 @@ static void wave_sort_u16(uint16_t *v, uint16_t n)
     }
 }
 
-/* Robustly reduce one complete detector edge to its most credible single
-   spatial lobe.  Detection uses median/MAD; retained samples stay in the
-   board's amplitude units so the UI remains an honest firmware waveform. */
+typedef struct {
+    uint16_t lo, hi, pk, peak;
+    float position, score;
+    uint8_t found;
+} WaveLobe;
+
+/* A wider patch of low-level noise must not win merely because it contains
+ * more diodes. Score mean core prominence times peak prominence. Tracking
+ * compares credible measured lobes before deciding whether relocation is due. */
+static WaveLobe wave_lobe(uint16_t *v, uint16_t n, uint16_t lo, uint16_t hi,
+                          uint16_t pk, uint16_t median, uint16_t wing_gate,
+                          uint32_t energy)
+{
+    WaveLobe c;
+    c.score = (float)energy * (float)(v[pk] - median) / (float)(hi - lo + 1u);
+    c.peak = (uint16_t)(v[pk] - median);
+    while (lo > 0u && v[lo - 1u] >= wing_gate &&
+           (uint16_t)(hi - lo + 1u) < WAVE_MAX_SUPPORT_WIDTH) lo--;
+    while (hi + 1u < n && v[hi + 1u] >= wing_gate &&
+           (uint16_t)(hi - lo + 1u) < WAVE_MAX_SUPPORT_WIDTH) hi++;
+    float sw = 0.0f, sx = 0.0f;
+    for (uint16_t k = lo; k <= hi; k++) {
+        float w = v[k] > median ? (float)(v[k] - median) : 0.0f;
+        sw += w; sx += w * (float)k;
+    }
+    c.position = sw > 0.0f ? sx / sw : (float)pk;
+    c.lo = lo; c.hi = hi; c.pk = pk; c.found = 1u;
+    return c;
+}
+
+static uint8_t wave_confirm(WaveTrack *t, float position, uint8_t required)
+{
+    if (t->pending_count &&
+        fabsf(position - t->pending) <= WAVE_PENDING_GATE_SENSORS) {
+        if (t->pending_count < 255u) t->pending_count++;
+    } else {
+        t->pending_count = 1u;
+    }
+    t->pending = position;
+    return t->pending_count >= required;
+}
+
+/* Remember only the acquisition reference briefly, never a missing waveform
+ * or a valid centroid. Real no-light measurements are zero in this frame. */
+static void wave_miss(WaveTrack *t)
+{
+    if (t->misses < WAVE_TRACK_MISS_FRAMES) t->misses++;
+    if (t->misses >= WAVE_TRACK_MISS_FRAMES) t->accepted_valid = 0u;
+}
+
 static uint8_t wave_filter_edge(uint8_t edge, uint16_t *v, uint16_t n,
                                 float *peak_pos)
 {
+    WaveTrack *t = &wave_track[edge];
+    WaveLobe best = {0}, near = {0}, selected;
+    float near_score = 0.0f;
     uint16_t median, mad, core_gate, wing_gate;
-    uint16_t best_lo = 0, best_hi = 0, best_pk = 0;
-    uint32_t best_energy = 0;
-    uint8_t found = 0;
-
-    if (n < 5u || n > MAX_SENSORS_PER_EDGE) {
+    if (n < 5u || n > EDGE_SCRATCH_CAPACITY) {
         memset(v, 0, n * sizeof(*v));
+        wave_miss(t); t->pending_count = 0u;
         return 0;
     }
     memcpy(wave_sort, v, n * sizeof(*v));
     wave_sort_u16(wave_sort, n);
     median = wave_sort[n / 2u];
     for (uint16_t i = 0; i < n; i++)
-        wave_sort[i] = (v[i] >= median) ? (uint16_t)(v[i] - median)
-                                        : (uint16_t)(median - v[i]);
+        wave_sort[i] = v[i] >= median ? (uint16_t)(v[i] - median)
+                                       : (uint16_t)(median - v[i]);
     wave_sort_u16(wave_sort, n);
     mad = wave_sort[n / 2u];
-
     {
-        uint32_t d = (uint32_t)WAVE_NOISE_MAD_K * (uint32_t)(mad + 1u);
+        uint32_t d = (uint32_t)WAVE_NOISE_MAD_K * ((uint32_t)mad + 1u);
         if (d < WAVE_NOISE_ABS) d = WAVE_NOISE_ABS;
         if (d > 65535u - median) d = 65535u - median;
         core_gate = (uint16_t)(median + d);
-        d = (uint32_t)WAVE_WING_MAD_K * (uint32_t)(mad + 1u);
+        d = (uint32_t)WAVE_WING_MAD_K * ((uint32_t)mad + 1u);
         if (d < WAVE_WING_ABS) d = WAVE_WING_ABS;
         if (d > 65535u - median) d = 65535u - median;
         wing_gate = (uint16_t)(median + d);
     }
-
     for (uint16_t i = 0; i < n;) {
         if (v[i] < core_gate) { i++; continue; }
         uint16_t lo = i, hi = i, pk = i;
@@ -113,78 +163,57 @@ static uint8_t wave_filter_edge(uint8_t edge, uint16_t *v, uint16_t n,
             energy += (uint32_t)(v[k] - median);
             if (v[k] > v[pk]) pk = k;
         }
-        uint16_t core_width = (uint16_t)(hi - lo + 1u);
-        uint32_t single_gate = (uint32_t)WAVE_SINGLE_CORE_MAD_K *
-                               (uint32_t)(mad + 1u);
-        if (single_gate < WAVE_SINGLE_CORE_ABS)
-            single_gate = WAVE_SINGLE_CORE_ABS;
-        uint8_t single_has_wing = 0u;
-        if (core_width == 1u) {
-            if (pk > 0u && v[pk - 1u] >= wing_gate)
-                single_has_wing = 1u;
-            if (pk + 1u < n && v[pk + 1u] >= wing_gate)
-                single_has_wing = 1u;
-        }
-        if ((core_width >= WAVE_MIN_CORE_WIDTH ||
-             (core_width == 1u && single_has_wing &&
-              (uint32_t)(v[pk] - median) >= single_gate)) &&
-            pk > WAVE_EDGE_GUARD_SENSORS &&
-            pk + WAVE_EDGE_GUARD_SENSORS + 1u < n &&
-            (!found || energy > best_energy)) {
-            best_lo = lo; best_hi = hi; best_pk = pk;
-            best_energy = energy; found = 1;
+        uint16_t width = (uint16_t)(hi - lo + 1u);
+        uint32_t single_gate = (uint32_t)WAVE_SINGLE_CORE_MAD_K * ((uint32_t)mad + 1u);
+        if (single_gate < WAVE_SINGLE_CORE_ABS) single_gate = WAVE_SINGLE_CORE_ABS;
+        uint8_t wing = (pk > 0u && v[pk - 1u] >= wing_gate) ||
+                      (pk + 1u < n && v[pk + 1u] >= wing_gate);
+        if ((width >= WAVE_MIN_CORE_WIDTH ||
+             (width == 1u && wing && (uint32_t)(v[pk] - median) >= single_gate)) &&
+            pk > WAVE_EDGE_GUARD_SENSORS && pk + WAVE_EDGE_GUARD_SENSORS + 1u < n) {
+            WaveLobe c = wave_lobe(v, n, lo, hi, pk, median, wing_gate, energy);
+            if (!best.found || c.score > best.score) best = c;
+            float distance = fabsf(c.position - t->accepted);
+            if (t->accepted_valid && distance <= WAVE_TRACK_JUMP_SENSORS) {
+                float score = c.score / (1.0f + 0.25f * distance * distance);
+                if (!near.found || score > near_score) { near = c; near_score = score; }
+            }
         }
         i = (uint16_t)(hi + 1u);
     }
-    if (!found) {
+    if (!best.found) {
+        wave_miss(t); t->pending_count = 0u;
         memset(v, 0, n * sizeof(*v));
-        wave_track[edge].accepted_valid = 0;
-        wave_track[edge].pending_count = 0;
         return 0;
     }
-
-    while (best_lo > 0u && v[best_lo - 1u] >= wing_gate &&
-           (uint16_t)(best_hi - best_lo + 1u) < WAVE_MAX_SUPPORT_WIDTH) best_lo--;
-    while (best_hi + 1u < n && v[best_hi + 1u] >= wing_gate &&
-           (uint16_t)(best_hi - best_lo + 1u) < WAVE_MAX_SUPPORT_WIDTH) best_hi++;
-
-    {
-        float sw = 0.0f, sx = 0.0f;
-        for (uint16_t i = best_lo; i <= best_hi; i++) {
-            float w = (v[i] > median) ? (float)(v[i] - median) : 0.0f;
-            sw += w; sx += w * (float)i;
-        }
-        *peak_pos = (sw > 0.0f) ? sx / sw : (float)best_pk;
-    }
-
-    WaveTrack *t = &wave_track[edge];
-    if (t->accepted_valid &&
-        fabsf(*peak_pos - t->accepted) <= WAVE_TRACK_JUMP_SENSORS) {
-        t->accepted = *peak_pos;
-        t->pending_count = 0;
+    selected = best;
+    if (near.found) {
+        selected = near;
+        /* Still display the measured tracked lobe while a clearly stronger
+         * distant lobe is being confirmed. This also permits real fast moves. */
+        /* A competing lobe can be inside the broad tracking gate. Comparing
+         * only to that gate could lock a weak ghost even after a nearby true
+         * lobe becomes much stronger. Compare the measured lobes themselves. */
+        uint8_t relocate = fabsf(best.position - near.position) > WAVE_PENDING_GATE_SENSORS &&
+            best.score >= WAVE_RELOCATE_SCORE_RATIO * near.score &&
+            (uint32_t)best.peak >= WAVE_RELOCATE_PEAK_RATIO * (uint32_t)near.peak;
+        if (relocate) {
+            if (wave_confirm(t, best.position, 2u)) { selected = best; t->pending_count = 0u; }
+        } else t->pending_count = 0u;
     } else {
-        if (t->pending_count &&
-            fabsf(*peak_pos - t->pending) <= WAVE_TRACK_JUMP_SENSORS) {
-            if (t->pending_count < 255u) t->pending_count++;
-        } else {
-            t->pending = *peak_pos;
-            t->pending_count = 1u;
-        }
-        /* 已跟踪的强单峰远移只需相邻两帧确认；首次出光仍需3帧。
-           避免快速笔迹每跨60mm都被额外清空两帧。 */
         uint8_t required = t->accepted_valid ? 2u : WAVE_CONFIRM_FRAMES;
-        if (t->pending_count < required) {
+        if (!wave_confirm(t, best.position, required)) {
+            wave_miss(t);
             memset(v, 0, n * sizeof(*v));
             return 0;
         }
-        t->accepted = *peak_pos;
-        t->accepted_valid = 1u;
-        t->pending_count = 0;
+        t->pending_count = 0u;
     }
-
+    *peak_pos = selected.position;
+    t->accepted = selected.position; t->accepted_valid = 1u; t->misses = 0u;
     for (uint16_t i = 0; i < n; i++) {
-        if (i < best_lo || i > best_hi || v[i] < wing_gate) v[i] = 0;
-        else v[i] = (v[i] > median) ? (uint16_t)(v[i] - median) : 0u;
+        if (i < selected.lo || i > selected.hi || v[i] < wing_gate) v[i] = 0;
+        else v[i] = v[i] > median ? (uint16_t)(v[i] - median) : 0u;
     }
     return 1;
 }
@@ -223,6 +252,11 @@ static void wave_filter_all(uint16_t *raw[EDGE_COUNT], const uint16_t *len)
         for (uint8_t e = 0; e < EDGE_COUNT; e++) {
             for (uint16_t i = 0; i < len[e]; i++, dense++) {
                 uint16_t cur = ok[e] ? raw[e][i] : 0u;
+#if LOW_LATENCY_ENABLE
+                /* Existing low-latency alpha is exactly 256/256: output is
+                   always cur. Avoid allocating an unused full-frame history. */
+                raw[e][i] = cur;
+#else
                 uint16_t old = wave_temporal[dense];
                 if (cur == 0u) {
                     /* Immediate clear prevents an EMA tail or a second lobe. */
@@ -233,19 +267,22 @@ static void wave_filter_all(uint16_t *raw[EDGE_COUNT], const uint16_t *len)
                     wave_temporal[dense] = cur;
                     raw[e][i] = cur;
                 } else {
-                    uint32_t alpha = moving[e % 4u < 2u ? 0u : 1u] ?
+                    uint32_t alpha = LOW_LATENCY_ENABLE ? 256u : moving[e % 4u < 2u ? 0u : 1u] ?
                                      240u : WAVE_TEMPORAL_ALPHA_Q8;
                     uint32_t mixed = (256u - alpha) * old + alpha * cur + 128u;
                     wave_temporal[dense] = (uint16_t)(mixed >> 8);
                     raw[e][i] = wave_temporal[dense];
                 }
+#endif
             }
         }
     }
 }
 #endif
 #if DEBUG_UI_STREAM || SEND_FULL_FRAME || (FULL_FRAME_EVERY_N > 0) || SEND_CAND_DEBUG_FRAME
-static uint16_t  tx_frame_idx;
+static uint32_t  tx_frame_idx;
+static uint32_t last_diagnostic_tick;
+static uint8_t diagnostic_sent;
 #endif
 #if SEND_CAND_DEBUG_FRAME
 static EdgeCandidates cand_debug[EDGE_COUNT];
@@ -685,6 +722,7 @@ void app_core_init(void)
 
 void app_core_run(void)
 {
+    bsp_uart_service();
     runtime_params_poll();
     if (runtime_params_take_algorithm_reset()) {
         /* A coordinate map changed: do not let pre-calibration tracking and
@@ -712,7 +750,7 @@ void app_core_run(void)
 #endif
 
     // 0. 主控：先测实际 18kHz 基频，再扫描采样相位；50%+ 占空比不再用 36kHz 二次谐波
-    if (!master_pulse_aligned && master_peak_idx != 0xFFFF && master_peak_val > 80) {
+    if (!LOW_LATENCY_ENABLE && !master_pulse_aligned && master_peak_idx != 0xFFFF && master_peak_val > 80) {
         uint32_t f = bsp_sensor_measure_laser(master_peak_idx);
         if (f == 0) f = DEMOD_FREQ_HZ;
         bsp_sensor_align_pulse(master_peak_idx, f);
@@ -725,13 +763,20 @@ void app_core_run(void)
     // 2. 主机本地采集（与从机一致，镜像边需翻转本段，保证整条边顺序统一）
     //    段前缀按逐段板型表计算(同边混板时前面各段槽数可能不同)
     uint16_t *my_raw = can_proto_get_edge_data(MY_EDGE) + board_seg_prefix(MY_EDGE, MY_SEGMENT);
-    bsp_sensor_acquire(my_raw, MY_SENSOR_COUNT, SENSOR_MODE);
+    can_proto_timing_mark(1);
+    uint16_t *diagnostic_before = can_proto_local_diagnostic_buffer();
+    bsp_sensor_acquire_pair(my_raw, diagnostic_before, MY_SENSOR_COUNT, SENSOR_MODE);
+    can_proto_timing_mark(2);
 #if TIMING_DEBUG
     toc(T_ACQ);
 #endif
+    uint32_t local_mirror_start = can_proto_timing_cycles();
 #if MY_MIRROR
     mirror_apply(my_raw, MY_SENSOR_COUNT);
+    if (diagnostic_before) mirror_apply(diagnostic_before, MY_SENSOR_COUNT);
 #endif
+    if (diagnostic_before) can_proto_capture_board_diagnostic(diagnostic_before, my_raw);
+    can_proto_timing_local_detail(can_proto_timing_elapsed(local_mirror_start));
     {
         uint16_t pk = 0;
         for (uint16_t i = 1; i < MY_SENSOR_COUNT; i++)
@@ -749,6 +794,8 @@ void app_core_run(void)
 #else
     can_proto_wait_all_edges(DATA_TIMEOUT_MS);
 #endif
+
+    can_proto_timing_mark(3);
 
     // 4. 关中断拷贝
     uint16_t *raw_ptrs[EDGE_COUNT];
@@ -768,9 +815,12 @@ void app_core_run(void)
     }
     __enable_irq();
 
+    can_proto_timing_fine_mark(0);
 #if WAVE_FILTER_ENABLE
     wave_filter_all(raw_ptrs, edge_len);
 #endif
+
+    can_proto_timing_fine_mark(1);
 
     /* 物理段序与默认段序相反的边：整条边反向，不能只做段内镜像 */
 #if REVERSE_EDGE_DOWN
@@ -806,6 +856,8 @@ void app_core_run(void)
     // }
     // // ===== 结束 =====
 
+    can_proto_timing_mark(4);
+
 #if RAW_ONLY
     // 纯包络调试：只发全部传感器包络原值，不做质心/坐标/交点
     bsp_uart_wait_done(200);
@@ -813,6 +865,7 @@ void app_core_run(void)
 #else
     // 5. 八边质心提取
     centroids_find(raw_ptrs, edge_len, &centroids);
+    can_proto_timing_fine_mark(2);
 
     // 5.1 每边时间稳定：One Euro 自适应低通（dt 由实际帧间隔得到）
     float frame_dt = SAMPLE_PERIOD_MS * 0.001f;
@@ -827,18 +880,29 @@ void app_core_run(void)
         if (cf_enable)
             centroid_filter_apply(&centroids, frame_dt);
     }
+    can_proto_timing_mark(5);
 #if TIMING_DEBUG
     toc(T_CENT);
 #endif
 
-    // 6. 候选层保留用于波形/峰值调试；产品几何严格使用同侧内外两个
-    //    当前质心连线。上/下二选一、左/右二选一，选中的两线直接求交。
-    candidates_find_k(raw_ptrs, edge_len, DEBUG_K, product_candidates);
+    // 6. 候选层仅用于调试；两种几何方案均使用当前滤波后的最终质心。
+    uint8_t need_candidate_debug = !LOW_LATENCY_ENABLE || can_proto_cycle_diagnostic();
+    if (need_candidate_debug)
+        candidates_find_k(raw_ptrs, edge_len, DEBUG_K, product_candidates);
+    can_proto_timing_fine_mark(3);
     runtime_params_calibration_update(&centroids);
-    select_run(product_candidates, product_select_bias, &product_selection);
+    can_proto_timing_fine_mark(4);
+    if (need_candidate_debug)
+        select_run(product_candidates, product_select_bias, &product_selection);
+    can_proto_timing_fine_mark(5);
     position_compute(&centroids, &pos_raw, frame_dt);
+    /* Keep legacy geometry state current for a live mode switch. New mode
+       joins exactly two final-centroid pairs, without altering those points. */
+    if(direct_pair_mode())
+        direct_pair_compute(&centroids, &pos_raw, cycle_complete_mask);
+    can_proto_timing_fine_mark(6);
     {
-        const PositionDebug *line_dbg = position_get_debug();
+        const PositionDebug *line_dbg = direct_pair_mode() ? direct_pair_debug() : position_get_debug();
         if (line_dbg != 0)
             product_debug = *line_dbg;
         else {
@@ -860,20 +924,31 @@ void app_core_run(void)
                      product_selection.x <= SCREEN_W + PRODUCT_SCREEN_MARGIN_MM &&
                      product_selection.y >= -PRODUCT_SCREEN_MARGIN_MM &&
                      product_selection.y <= SCREEN_H + PRODUCT_SCREEN_MARGIN_MM);
+    can_proto_timing_mark(6);
 #if TIMING_DEBUG
     toc(T_POS);
 #endif
 
-    // 7. 位置级 One Euro 滤波（dt 必须用实际帧间隔，旧代码一直用初始化时的 5ms）
-    kalman.dt = frame_dt;
-    /* 范围保护和异常确认始终执行；运行时开关只控制自适应平滑。
-       原始两线交点保留在x_line/y_line，屏幕上的交点使用最终输出。 */
-    kalman_update(&kalman, &pos_raw, &pos_filt);
+    // 7. 新方案输出真实两线交点；稳定处理在质心层完成，不再移动求交结果。
+    uint8_t position_mode=direct_pair_mode();
+    if(position_mode!=last_position_mode) {
+        kalman_init(&kalman,frame_dt);
+        last_position_mode=position_mode;
+    }
+    if(position_mode) {
+        pos_filt=pos_raw;
+        kalman.held=0u;
+    } else {
+        kalman.dt = frame_dt;
+        kalman_observe_centroids(&kalman, &centroids, frame_dt);
+        kalman_update(&kalman, &pos_raw, &pos_filt);
+    }
     product_debug.x_cross_out = pos_filt.x;
     product_debug.y_cross_out = pos_filt.y;
     product_debug.cross_out_valid = pos_filt.valid;
     if (kalman.held) product_debug.cross_source = 2u;
     else if (!pos_filt.valid) product_debug.cross_source = 0u;
+    can_proto_timing_mark(7);
 #if TIMING_DEBUG
     toc(T_KAL);
 #endif
@@ -881,10 +956,29 @@ void app_core_run(void)
     // 8. 等上一帧串口发完再组帧（帧缓冲被 DMA 引用，防止覆盖正在发送的帧）。
     //    放在这里而不是帧尾固定 HAL_Delay(55)：串口在线时间与下一轮采集/等待重叠，
     //    帧周期由 max(串口57ms, 采集+等从机) 决定，而不是两者相加
+#if !(DEBUG_UI_STREAM && FAST_POSITION_ENABLE)
     bsp_uart_wait_done(200);
+#endif
+    can_proto_timing_mark(8);
 
     // 9. 单帧下发
 #if DEBUG_UI_STREAM
+#if FAST_POSITION_ENABLE
+    /* Latest coordinate goes first. Diagnostic DMA is limited to small
+       packets and never keeps this sampling loop waiting for a full frame. */
+    frame_send_fast_position(&pos_filt, &product_debug, tx_frame_idx, HAL_GetTick());
+    if (bsp_uart_diagnostic_available() &&
+        (LOW_LATENCY_ENABLE ? can_proto_cycle_diagnostic() :
+         (!diagnostic_sent || HAL_GetTick() - last_diagnostic_tick >= DIAGNOSTIC_PERIOD_MS))) {
+        frame_send_diagnostic(raw_ptrs, edge_len, &centroids,
+                              &pos_filt, &product_debug, product_candidates,
+                              &product_selection, tx_frame_idx, HAL_GetTick());
+        last_diagnostic_tick = HAL_GetTick();
+        diagnostic_sent = 1;
+    }
+    bsp_uart_service();
+    tx_frame_idx++;
+#else
     // Unified diagnostic stream: the UI displays the board-processed layer and
     // firmware's own results without running any signal/position algorithm.
     frame_send_diagnostic(raw_ptrs, edge_len, &centroids,
@@ -892,6 +986,7 @@ void app_core_run(void)
                           &product_selection, tx_frame_idx,
                           HAL_GetTick());
     tx_frame_idx++;
+#endif /* FAST_POSITION_ENABLE */
 #elif SEND_CAND_DEBUG_FRAME
     // Iteration 02 验证：原始波形 + C 候选 + 多边投票结果
     candidates_find_k(raw_ptrs, edge_len, DEBUG_K, cand_debug);

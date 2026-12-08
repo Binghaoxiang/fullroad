@@ -14,7 +14,13 @@
 #define MAX_PEAKS        64
 #define MAX_GROUPS       64
 
-static float    s_norm[MAX_SENSORS_PER_EDGE];
+/* Bound scratch RAM by the configured physical layout, including mixed PCBs.
+ * Keep the public input limit as an additional bound for larger layouts. */
+#define CAND_MAX2(a, b) ((a) > (b) ? (a) : (b))
+#define CAND_MAX_SEGMENTS CAND_MAX2(CAND_MAX2(CAND_MAX2(UP_SEGMENTS, DOWN_SEGMENTS), CAND_MAX2(LEFT_SEGMENTS, RIGHT_SEGMENTS)), CAND_MAX2(CAND_MAX2(IN_UP_SEGMENTS, IN_DOWN_SEGMENTS), CAND_MAX2(IN_LEFT_SEGMENTS, IN_RIGHT_SEGMENTS)))
+#define CAND_PHYSICAL_CAPACITY (CAND_MAX_SEGMENTS * SEG_SENSORS_35CM * SENSOR_UNIT)
+#define CAND_WORKSPACE_SENSORS ((CAND_PHYSICAL_CAPACITY < MAX_SENSORS_PER_EDGE) ? CAND_PHYSICAL_CAPACITY : MAX_SENSORS_PER_EDGE)
+static float    s_norm[CAND_WORKSPACE_SENSORS];
 static uint16_t s_hist[256];
 static uint16_t s_peak_idx[MAX_PEAKS];
 static float    s_peak_amp[MAX_PEAKS];
@@ -309,7 +315,7 @@ void candidates_find_edge_k(uint8_t edge, const uint16_t *signal,
     float noise, thr;
 
     out->n = 0;
-    n = (len > MAX_SENSORS_PER_EDGE) ? MAX_SENSORS_PER_EDGE : len;
+    n = (len > CAND_WORKSPACE_SENSORS) ? CAND_WORKSPACE_SENSORS : len;
     if (n < 3) return;
 
     for (i = 0; i < n; i++) {

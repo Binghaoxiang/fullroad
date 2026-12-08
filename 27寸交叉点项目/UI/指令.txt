@@ -1,0 +1,1 @@
+& "C:\Users\a\AppData\Local\Programs\Python\Python312\pythonw.exe" "C:\Users\a\Desktop\sreen_27cun\UI\unified_ui.py"

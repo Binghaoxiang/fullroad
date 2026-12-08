@@ -125,6 +125,12 @@ uint8_t bsp_can_send(uint32_t id, uint8_t *data, uint8_t len)
 }
 
 // TX FIFO 是否有空位（从机发送前检查，避免丢帧）
+void bsp_can_abort_pending(void)
+{
+    HAL_FDCAN_AbortTxRequest(&hfdcan1,
+        FDCAN_TX_BUFFER0 | FDCAN_TX_BUFFER1 | FDCAN_TX_BUFFER2);
+}
+
 uint8_t bsp_can_tx_free(void)
 {
     bsp_can_service();

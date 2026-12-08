@@ -1,4 +1,4 @@
-﻿// centroid.c
+// centroid.c
 #include "centroid.h"
 #include "config.h"
 #include "runtime_params.h"
@@ -9,116 +9,37 @@
 
 #if CENTROID_ALGO_PEAK
 
-/* 跟踪窗加权质心（v4：宽/窄自适应）
- *
- * up/in_up 的光斑剖面在一个位置可能是 14 个点宽的平台，右侧 in_right 只有 5 个点。
- * 固定窄高斯（W=4, sigma=1.2）在宽平台上会锁到平台左边或右边的局部峰，
- * 出现 22 ↔ 28 的两模式跳变；固定窗/宽窗能把平台平均掉。
- *
- * 现在：
- *   1) 峰附近 ±CENTROID_FLAT_SCAN 内 >= CENTROID_FLAT_RATIO*peak 的点数
- *      >= CENTROID_FLAT_MIN_CNT 时判为宽剖面，用 W=7 / sigma=2.5；
- *      否则保持 W=4 / sigma=1.2。
- *   2) 静止时窗口中心使用连续跟踪位置；全局主峰移动超过约1个索引时
- *      立即把窗口移到新峰，避免高斯窗拖着质心慢慢追赶激光。
- *   3) 计算结果再做快速连续跟踪，静止抖动交给后级中值/One Euro抑制。
- *   4) 全局峰仍只用于有效性判断和质量权重(peak)。
- */
-static float   g_track_pos[8];
-static uint8_t g_track_ok[8];
-
+/* Region moment, after the master has confirmed ONE spatial lobe.
+ * Fourth-power normalized amplitude suppresses noisy wings continuously.
+ * No argmax-centred
+ * window, discrete width mode or history-dependent spatial anchor is used:
+ * two similar local peaks can exchange height without moving the window.
+ * Time filtering remains a separate step, in sensor coordinates. */
 static void find_centroid(uint16_t *signal, uint16_t len, Centroid *c, uint8_t edge)
 {
-    float norm[256];
-    uint16_t n = (len > 256) ? 256 : len;
-    if (n == 0) {
-        c->position = 0.0f; c->peak = 0.0f; c->valid = 0;
-        g_track_ok[edge] = 0;
-        return;
-    }
-
+    (void)edge;
+    uint16_t n = len > EDGE_SCRATCH_CAPACITY ? EDGE_SCRATCH_CAPACITY : len;
+    uint16_t peak = 0;
+    uint16_t support = 0;
     for (uint16_t i = 0; i < n; i++) {
-        norm[i] = (float)signal[i] / ADC_MAX;
-        if (norm[i] > 1.0f) norm[i] = 1.0f;
+        uint16_t value = signal[i] > 4095u ? 4095u : signal[i];
+        if (value > peak) peak = value;
+        if (value) support++;
     }
-
-    // 1) 全局峰值：只用于有效性判断/质量权重
-    uint16_t gpk = 0;
-    for (uint16_t i = 1; i < n; i++)
-        if (norm[i] > norm[gpk]) gpk = i;
-    float gpeak = norm[gpk];
-    if (gpeak < runtime_params_get()->centroid_threshold) {
-        c->position = 0.0f;
-        c->peak = 0.0f;
-        c->valid = 0;
-        g_track_ok[edge] = 0;
-        return;
+    c->peak = (float)peak / ADC_MAX;
+    c->valid = support >= 2u && peak > 0u &&
+               c->peak >= runtime_params_get()->centroid_threshold;
+    c->position = 0.0f;
+    if (!c->valid) { c->peak = 0.0f; return; }
+    float sw = 0.0f, sx = 0.0f;
+    float inv_peak = 1.0f/(float)peak;
+    for (uint16_t i = 0; i < n; i++) {
+        float value = (float)(signal[i] > 4095u ? 4095u : signal[i])*inv_peak;
+        float square = value*value;
+        float w = square*square;
+        sw += w; sx += w*(float)i;
     }
-
-    // 2) 判宽剖面：峰附近有多少点仍接近峰值
-    int fl = (int)gpk - CENTROID_FLAT_SCAN;
-    int fh = (int)gpk + CENTROID_FLAT_SCAN;
-    if (fl < 0) fl = 0;
-    if (fh > (int)n - 1) fh = (int)n - 1;
-    float flat_thr = gpeak * CENTROID_FLAT_RATIO;
-    int flat_cnt = 0;
-    for (int i = fl; i <= fh; i++)
-        if (norm[i] >= flat_thr) flat_cnt++;
-
-    uint8_t wide = (flat_cnt >= CENTROID_FLAT_MIN_CNT);
-    int   W = wide ? CENTROID_WIDE_W : CENTROID_GAUSS_W;
-    float sigma = wide ? CENTROID_WIDE_SIGMA : CENTROID_GAUSS_SIGMA;
-
-    // 3) 窗口中心：静止连续，运动时立即重定到当前主峰。
-    float center;
-    if (g_track_ok[edge]) {
-        center = g_track_pos[edge];
-        if (fabsf((float)gpk - center) > CENTROID_MOVE_RECENTER)
-            center = (float)gpk;
-    } else {
-        center = (float)gpk;
-    }
-
-    // 4) 窗内先减最小值，再加权
-    int s = (int)floorf(center) - W;
-    int e = (int)ceilf(center)  + W;
-    if (s < 0) s = 0;
-    if (e > (int)n - 1) e = (int)n - 1;
-
-    float base = norm[s];
-    for (int i = s + 1; i <= e; i++)
-        if (norm[i] < base) base = norm[i];
-
-    float sw = 0.0f, swi = 0.0f;
-    const float inv2s2 = 1.0f / (2.0f * sigma * sigma);
-    for (int i = s; i <= e; i++) {
-        float w = norm[i] - base;
-        if (w <= 0.0f) continue;
-        float dx = (float)i - center;
-        w *= expf(-dx * dx * inv2s2);
-        sw += w;
-        swi += (float)i * w;
-    }
-    if (sw <= 1e-9f) {
-        c->position = 0.0f;
-        c->peak = 0.0f;
-        c->valid = 0;
-        g_track_ok[edge] = 0;
-        return;
-    }
-
-    float pos = swi / sw;
-    c->position = pos;
-    c->peak = gpeak;
-    c->valid = 1;
-
-    // 5) 连续跟踪：大移动直接跟上，小变化快速更新供下一帧定位窗口。
-    if (!g_track_ok[edge] || fabsf(pos - g_track_pos[edge]) > CENTROID_TRACK_JUMP) {
-        g_track_pos[edge] = pos;
-    } else {
-        g_track_pos[edge] += CENTROID_TRACK_EMA * (pos - g_track_pos[edge]);
-    }
-    g_track_ok[edge] = 1;
+    c->position = sx/sw;
 }
 
 void centroids_find(uint16_t *raw[8], const uint16_t *edge_len, Centroids *c)
@@ -136,8 +57,8 @@ void centroids_find(uint16_t *raw[8], const uint16_t *edge_len, Centroids *c)
 /* 旧算法：绝对阈值 + 最大能量区域 + 加权平均（保留可回退） */
 static void find_centroid(uint16_t *signal, uint16_t len, Centroid *c)
 {
-    float norm[256];
-    uint16_t n = (len > 256) ? 256 : len;
+    float norm[EDGE_SCRATCH_CAPACITY];
+    uint16_t n = (len > EDGE_SCRATCH_CAPACITY) ? EDGE_SCRATCH_CAPACITY : len;
 
     for (uint16_t i = 0; i < n; i++) {
         norm[i] = (float)signal[i] / ADC_MAX;

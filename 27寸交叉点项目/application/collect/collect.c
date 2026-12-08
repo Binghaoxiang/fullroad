@@ -9,6 +9,7 @@
 #include "can_proto.h"
 
 static uint16_t buf[HW_SENSOR_MAX];
+static uint16_t diagnostic_before[SEG_SENSOR_COUNT];
 
 void collect_init(void)
 {
@@ -23,11 +24,22 @@ void collect_run(void)
         return;   // 没等到同步（主机没上电/总线异常），跳过本轮
     }
 
-    bsp_sensor_acquire(buf, MY_SENSOR_COUNT, SENSOR_MODE);
+    uint32_t acquisition_start = can_proto_timing_cycles();
+    uint8_t observe = can_proto_board_diagnostic_requested();
+    bsp_sensor_acquire_pair(buf, observe ? diagnostic_before : 0, MY_SENSOR_COUNT, SENSOR_MODE);
+    uint32_t acquisition_us = can_proto_timing_elapsed(acquisition_start);
+    uint32_t mirror_start = can_proto_timing_cycles();
 #if MY_MIRROR
     mirror_apply(buf, MY_SENSOR_COUNT);
+    if (observe) mirror_apply(diagnostic_before, MY_SENSOR_COUNT);
 #endif
+    uint32_t mirror_us = can_proto_timing_elapsed(mirror_start);
+    /* Timing precedes waveform, so the master receives it before completing
+       this segment. Waveform IDs, payloads and sync remain unchanged. */
+    can_proto_send_acquire_time(acquisition_us, mirror_us);
     can_proto_send_data(buf, MY_SENSOR_COUNT);
+    /* Product packets are queued first. Diagnostic loss never suppresses them. */
+    if (observe) can_proto_capture_board_diagnostic(diagnostic_before, buf);
 }
 
 #else

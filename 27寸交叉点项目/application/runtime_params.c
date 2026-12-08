@@ -1,4 +1,6 @@
 #include "runtime_params.h"
+#include "incidence.h"
+#include "direct_pair.h"
 #include "config.h"
 #include "bsp_uart.h"
 #include "board_map.h"
@@ -17,6 +19,9 @@
 #define CMD_CALIB_IMPORT_BEGIN 5u
 #define CMD_CALIB_IMPORT_EDGE  6u
 #define CMD_CALIB_IMPORT_COMMIT 7u
+#define CMD_DIAGNOSTIC_TARGET 8u
+#define CMD_INCIDENCE_CONFIG 9u
+#define CMD_POSITION_MODE 10u
 #define CMD_SET_LEN 28u
 #define CMD_CAPTURE_LEN 17u
 #define CMD_IMPORT_EDGE_MAX_LEN (10u + 8u * CALIB_MAX_POINTS)
@@ -72,6 +77,15 @@ static float calibration_import_mm[8][CALIB_MAX_POINTS];
 static CalibrationFlashRecord flash_record;
 #endif
 static uint8_t algorithm_reset_pending;
+static uint8_t diagnostic_edge = 0xFFu, diagnostic_segment;
+static uint32_t diagnostic_deadline;
+uint8_t runtime_params_diagnostic_target(uint8_t *edge, uint8_t *segment)
+{
+    if (diagnostic_edge >= EDGE_COUNT || (int32_t)(diagnostic_deadline-HAL_GetTick()) <= 0)
+        return 0;
+    *edge = diagnostic_edge; *segment = diagnostic_segment;
+    return 1;
+}
 
 /* Joint calibration is rebuilt from the persisted per-edge nodes at boot or
  * Apply time.  It deliberately is not stored in Flash, so existing CAL5
@@ -637,6 +651,14 @@ float runtime_params_map_edge(uint8_t edge, float sensor_position)
     return default_map_edge(edge, sensor_position);
 }
 
+float runtime_params_map_edge_for_angle(uint8_t edge, float sensor_position, uint8_t use_product_map)
+{
+    if (edge>=EDGE_COUNT || !isfinite(sensor_position)) return NAN;
+    if (sensor_position<0.0f || sensor_position>(float)(board_edge_data_count(edge)-1u)) return NAN;
+    return use_product_map ? runtime_params_map_edge(edge,sensor_position)
+                           : default_map_edge(edge,sensor_position);
+}
+
 static void reset_calibration(void)
 {
     set_default_edge_ranges();
@@ -834,18 +856,17 @@ uint8_t runtime_params_take_algorithm_reset(void)
 
 static void apply_set(const uint8_t *cmd)
 {
-    RuntimeParams next = p;
-    next.centroid_filter_enable = cmd[4] ? 1u : 0u;
-    next.position_filter_enable = cmd[5] ? 1u : 0u;
-    memcpy(&next.centroid_threshold, &cmd[8], 4);
-    memcpy(&next.position_outlier_mm, &cmd[12], 4);
-    memcpy(&next.cross_min_conf, &cmd[16], 4);
-    memcpy(&next.position_jump_mm, &cmd[20], 4);
-    next.centroid_threshold = clampf(next.centroid_threshold, 0.0001f, 0.5f, p.centroid_threshold);
-    next.position_outlier_mm = clampf(next.position_outlier_mm, 1.0f, 200.0f, p.position_outlier_mm);
-    next.cross_min_conf = clampf(next.cross_min_conf, 0.0f, 1.0f, p.cross_min_conf);
-    next.position_jump_mm = clampf(next.position_jump_mm, 1.0f, 500.0f, p.position_jump_mm);
-    p = next;
+    float threshold, outlier, confidence, jump;
+    memcpy(&threshold, &cmd[8], 4);
+    memcpy(&outlier, &cmd[12], 4);
+    memcpy(&confidence, &cmd[16], 4);
+    memcpy(&jump, &cmd[20], 4);
+    p.centroid_filter_enable = cmd[4] ? 1u : 0u;
+    p.position_filter_enable = cmd[5] ? 1u : 0u;
+    p.centroid_threshold = clampf(threshold, 0.0001f, 0.5f, p.centroid_threshold);
+    p.position_outlier_mm = clampf(outlier, 1.0f, 200.0f, p.position_outlier_mm);
+    p.cross_min_conf = clampf(confidence, 0.0f, 1.0f, p.cross_min_conf);
+    p.position_jump_mm = clampf(jump, 1.0f, 500.0f, p.position_jump_mm);
 }
 
 void runtime_params_poll(void)
@@ -857,7 +878,7 @@ void runtime_params_poll(void)
         if (rx_n == 1 && b != CMD_HEADER_1) { rx_n = (b == CMD_HEADER_0) ? 1u : 0u; continue; }
         rx[rx_n++] = b;
         if (rx_n < 4) continue;
-        if (rx[3] < CMD_SET_PARAMS || rx[3] > CMD_CALIB_IMPORT_COMMIT) {
+        if (rx[3] < CMD_SET_PARAMS || rx[3] > CMD_POSITION_MODE) {
             rx_n = 0;
             continue;
         }
@@ -872,14 +893,28 @@ void runtime_params_poll(void)
             needed = (uint8_t)(10u + 8u * count);
         } else {
             needed = (rx[3] == CMD_SET_PARAMS) ? CMD_SET_LEN :
-                     (rx[3] == CMD_CALIB_CAPTURE) ? CMD_CAPTURE_LEN : 8u;
+                     (rx[3] == CMD_CALIB_CAPTURE) ? CMD_CAPTURE_LEN :
+                     (rx[3] == CMD_DIAGNOSTIC_TARGET) ? 10u :
+                     (rx[3] == CMD_POSITION_MODE) ? 9u :
+                     (rx[3] == CMD_INCIDENCE_CONFIG) ? (8u+INCIDENCE_CONFIG_BYTES) : 8u;
         }
         if (rx_n < needed) continue;
         if (rx[2] == CMD_VERSION &&
             crc16_ccitt(&rx[2], (uint16_t)(needed - 6)) ==
                 (uint16_t)(rx[needed - 4] | ((uint16_t)rx[needed - 3] << 8)) &&
             rx[needed - 2] == 0xFEu && rx[needed - 1] == 0xFDu) {
-            if (rx[3] == CMD_SET_PARAMS) apply_set(rx);
+            if (rx[3] == CMD_POSITION_MODE) {
+                (void)direct_pair_set_mode(rx[4]);
+            } else if (rx[3] == CMD_INCIDENCE_CONFIG) {
+                (void)incidence_configure(rx+4);
+            } else if (rx[3] == CMD_DIAGNOSTIC_TARGET) {
+                uint8_t e = rx[4], s = rx[5];
+                if (e == 0xFFu) diagnostic_edge = 0xFFu;
+                else if (e < EDGE_COUNT && s < board_edge_seg_total(e)) {
+                    diagnostic_edge = e; diagnostic_segment = s;
+                    diagnostic_deadline = HAL_GetTick()+2500u;
+                }
+            } else if (rx[3] == CMD_SET_PARAMS) apply_set(rx);
             else if (rx[3] == CMD_CALIB_CAPTURE) {
                 uint8_t requested;
                 memcpy(&capture_x, &rx[4], 4);

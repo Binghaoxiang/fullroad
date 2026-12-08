@@ -136,7 +136,32 @@ static uint8_t make_line(float x1, float y1, float x2, float y2,
 /* 上下4点的相近信号判据。相对于当前最强点达到60%，认为可共同拟合。
  * 选中3/4点后按峰值加权求共同X，强制构造 x=常数 的竖直光路线。
  * 这一步有意不拟合斜率，避免质心小偏差在远处被斜率放大。 */
-#define VERTICAL_MULTI_REL_MIN  0.60f
+/* Smooth confidence before selecting support. A hard 60% threshold made
+ * a stationary three-point fit alternate with a differently biased pair. */
+static float quality_state[8];
+static uint8_t quality_init[8];
+static uint8_t signal_present[8];
+static float stable_quality(uint8_t edge, float q, uint8_t valid, float dt)
+{
+    if (!valid || !isfinite(q) || q <= 0.0f) {
+        quality_init[edge] = 0;
+        return 0.0f;
+    }
+    if (!quality_init[edge]) quality_state[edge] = q;
+    else quality_state[edge] += dt / (dt + 0.080f) * (q - quality_state[edge]);
+    quality_init[edge] = 1;
+    return quality_state[edge];
+}
+
+static uint8_t stable_present(uint8_t edge, float q, uint8_t valid)
+{
+    if (!valid || !isfinite(q)) signal_present[edge] = 0;
+    else {
+        float threshold = POSITION_BIAS_MIN_PEAK * (signal_present[edge] ? 0.70f : 1.0f);
+        signal_present[edge] = q >= threshold;
+    }
+    return signal_present[edge];
+}
 
 typedef struct {
     float x;
@@ -499,23 +524,33 @@ void position_compute(Centroids *c, Position *p, float dt)
     float y_in_left  = edge_to_coord(&c->in_left,  EDGE_IN_LEFT);
     float y_in_right = edge_to_coord(&c->in_right, EDGE_IN_RIGHT);
 
+    /* Apply Schmitt confidence to the already valid signal. It cannot revive
+     * an absent centroid. 0.02 peak was toggling the same stationary strip
+     * in/out of geometry even after relative weights had been smoothed. */
+    Centroids quality = *c;
+    Centroid *qp[8] = {&quality.up, &quality.down, &quality.left, &quality.right,
+                      &quality.in_up, &quality.in_down, &quality.in_left, &quality.in_right};
+    uint8_t present[8];
+    float qdt = (isfinite(dt) && dt > 0.0f) ? fminf(dt, 0.25f) : 0.016f;
+    for (uint8_t i = 0; i < 8; i++) {
+        qp[i]->peak = stable_quality(i, qp[i]->peak, qp[i]->valid, qdt);
+        present[i] = stable_present(i, qp[i]->peak, qp[i]->valid);
+    }
+    c = &quality;
+
     // 2) 内外边装配偏置在线学习，修正内圈坐标
     uint8_t top_ok = (c->up.valid && c->in_up.valid &&
                       isfinite(x_up) && isfinite(x_in_up) &&
-                      c->up.peak >= POSITION_BIAS_MIN_PEAK &&
-                      c->in_up.peak >= POSITION_BIAS_MIN_PEAK);
+                      present[EDGE_UP] && present[EDGE_IN_UP]);
     uint8_t bot_ok = (c->down.valid && c->in_down.valid &&
                       isfinite(x_down) && isfinite(x_in_down) &&
-                      c->down.peak >= POSITION_BIAS_MIN_PEAK &&
-                      c->in_down.peak >= POSITION_BIAS_MIN_PEAK);
+                      present[EDGE_DOWN] && present[EDGE_IN_DOWN]);
     uint8_t lft_ok = (c->left.valid && c->in_left.valid &&
                       isfinite(y_left) && isfinite(y_in_left) &&
-                      c->left.peak >= POSITION_BIAS_MIN_PEAK &&
-                      c->in_left.peak >= POSITION_BIAS_MIN_PEAK);
+                      present[EDGE_LEFT] && present[EDGE_IN_LEFT]);
     uint8_t rgt_ok = (c->right.valid && c->in_right.valid &&
                       isfinite(y_right) && isfinite(y_in_right) &&
-                      c->right.peak >= POSITION_BIAS_MIN_PEAK &&
-                      c->in_right.peak >= POSITION_BIAS_MIN_PEAK);
+                      present[EDGE_RIGHT] && present[EDGE_IN_RIGHT]);
 
     float x_in_up_corr   = x_in_up;
     float x_in_down_corr = x_in_down;
@@ -548,13 +583,13 @@ void position_compute(Centroids *c, Position *p, float dt)
     };
     uint8_t vv[4] = {
         (uint8_t)(c->up.valid && isfinite(x_up) &&
-                  c->up.peak >= POSITION_BIAS_MIN_PEAK),
+                  present[EDGE_UP]),
         (uint8_t)(c->in_up.valid && isfinite(x_in_up_corr) &&
-                  c->in_up.peak >= POSITION_BIAS_MIN_PEAK),
+                  present[EDGE_IN_UP]),
         (uint8_t)(c->in_down.valid && isfinite(x_in_down_corr) &&
-                  c->in_down.peak >= POSITION_BIAS_MIN_PEAK),
+                  present[EDGE_IN_DOWN]),
         (uint8_t)(c->down.valid && isfinite(x_down) &&
-                  c->down.peak >= POSITION_BIAS_MIN_PEAK),
+                  present[EDGE_DOWN]),
     };
     uint8_t vertical_valid_mask = 0;
     for (uint8_t i = 0; i < 4; i++)
@@ -564,8 +599,15 @@ void position_compute(Centroids *c, Position *p, float dt)
         if (vv[i] && vp[i].q > vmax_q) vmax_q = vp[i].q;
     if (vmax_q > 0.0f) {
         for (uint8_t i = 0; i < 4; i++) {
-            if (vv[i] && vp[i].q >= vmax_q * VERTICAL_MULTI_REL_MIN)
+            if (!vv[i]) continue;
+            float relative = vp[i].q / vmax_q;
+            /* Continuous entry/exit weight: a fading detector contributes
+             * progressively less instead of moving the fitted X in one step. */
+            float blend = fminf(1.0f, fmaxf(0.0f, (relative - 0.35f) / 0.30f));
+            if (blend > 0.0f) {
+                vp[i].q *= blend;
                 vertical_point_mask |= vp[i].bit;
+            }
         }
     }
     uint8_t vertical_point_count =

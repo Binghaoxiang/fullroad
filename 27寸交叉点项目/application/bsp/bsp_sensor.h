@@ -8,6 +8,14 @@
 #define SENSOR_MODE_FILTERED 1
 #define SENSOR_MODE_BOTH     2
 
+/* Cycle sums for one acquisition: MUX/settle, discarded ADC reads,
+ * ADC sampling window, demodulation arithmetic, board postprocessing.
+ * Wall time includes interrupt service and measurement overhead. */
+#define SENSOR_TIMING_PHASES 5
+const uint32_t *bsp_sensor_get_phase_us(void);
+void bsp_sensor_set_full_scan(uint8_t enabled);
+const uint8_t *bsp_sensor_get_scan_meta(void);
+uint64_t bsp_sensor_get_scan_mask(void);
 void bsp_sensor_init(void);
 void bsp_sensor_calibrate(void);
 void bsp_sensor_acquire(uint16_t *buf, uint16_t count, uint8_t mode);

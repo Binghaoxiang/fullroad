@@ -1,5 +1,4 @@
-﻿// config.h
-#ifndef CONFIG_H
+﻿#ifndef CONFIG_H
 #define CONFIG_H
 
 #define EDGE_UP      0
@@ -14,22 +13,56 @@
 
 // ==================== 编译时只改这几个 ====================
 #ifndef MY_EDGE
-#define MY_EDGE       EDGE_UP      // 当前烧录目标：外上左侧主控
+
+#define MY_EDGE       EDGE_RIGHT      // 当前烧录目标：外上左侧主控
 #endif
 #ifndef MY_SEGMENT
-#define MY_SEGMENT    0             // 外上左段
+#define MY_SEGMENT    0          // 外上左段+
 #endif
 #ifndef MCU_IS_MASTER
-#define MCU_IS_MASTER 1             // 主控
+#define MCU_IS_MASTER 0         // 主控
+
 #endif
 
-// ==================== 板型选择（本 MCU 按实物只改这一行） ====================
-// 30cm 板: 7 个 mux, 前 6 个各接 8 颗, 第 7 个接 2 颗 => 6*8+2 = 50 颗/段
-// 35cm 板: 8 个 mux, 前 7 个各接 8 颗, 第 8 个接 2 颗 => 7*8+2 = 58 颗/段
-#define BOARD_30CM   0
-#define BOARD_35CM   1
+// ==================== 本工程板型由边号/段号自动确定 ====================
+// 只设置 MY_EDGE、MY_SEGMENT、MCU_IS_MASTER，不再手动填写板长。
+// 上边(内外): 段0=30cm、段1=35cm；下边相反；左右全为35cm。
+#define BOARD_30CM 0
+#define BOARD_35CM 1
+#if MY_EDGE < EDGE_UP || MY_EDGE >= EDGE_COUNT
+#error "Invalid MY_EDGE (expected 0..7)"
+#endif
+#if MY_SEGMENT < 0 || MY_SEGMENT > 1
+#error "Invalid MY_SEGMENT (expected 0 or 1)"
+#endif
+#if (MY_EDGE == EDGE_LEFT || MY_EDGE == EDGE_RIGHT || MY_EDGE == EDGE_IN_LEFT || MY_EDGE == EDGE_IN_RIGHT) && MY_SEGMENT != 0
+#error "Left/right edges have only segment 0"
+#endif
+#if MCU_IS_MASTER != 0 && MCU_IS_MASTER != 1
+#error "MCU_IS_MASTER must be 0 or 1"
+#endif
+#if MCU_IS_MASTER && (MY_EDGE != EDGE_UP || MY_SEGMENT != 0)
+#error "This system master must be outer UP segment 0"
+#endif
+#if (MY_EDGE == EDGE_UP || MY_EDGE == EDGE_IN_UP)
+#if MY_SEGMENT == 0
+#define EXPECTED_BOARD_TYPE BOARD_30CM
+#else
+#define EXPECTED_BOARD_TYPE BOARD_35CM
+#endif
+#elif (MY_EDGE == EDGE_DOWN || MY_EDGE == EDGE_IN_DOWN)
+#if MY_SEGMENT == 0
+#define EXPECTED_BOARD_TYPE BOARD_35CM
+#else
+#define EXPECTED_BOARD_TYPE BOARD_30CM
+#endif
+#else
+#define EXPECTED_BOARD_TYPE BOARD_35CM
+#endif
 #ifndef BOARD_TYPE
-#define BOARD_TYPE    BOARD_30CM    // 外上左侧30cm板
+#define BOARD_TYPE EXPECTED_BOARD_TYPE
+#elif BOARD_TYPE != EXPECTED_BOARD_TYPE
+#error "BOARD_TYPE conflicts with this edge/segment; remove manual override"
 #endif
 
 // ==================== 采集路径选择（v2 采集核心，按原理图接线）====================
@@ -105,6 +138,10 @@
 
 // 单边数据缓冲上限（3 段 * 每段 116 = 348，留余量）
 #define MAX_SENSORS_PER_EDGE 512
+#define EDGE_MAX2(a,b) ((a) > (b) ? (a) : (b))
+#define EDGE_MAX_SEGMENTS EDGE_MAX2(EDGE_MAX2(EDGE_MAX2(UP_SEGMENTS,DOWN_SEGMENTS),EDGE_MAX2(LEFT_SEGMENTS,RIGHT_SEGMENTS)),EDGE_MAX2(EDGE_MAX2(IN_UP_SEGMENTS,IN_DOWN_SEGMENTS),EDGE_MAX2(IN_LEFT_SEGMENTS,IN_RIGHT_SEGMENTS)))
+#define EDGE_PHYSICAL_CAPACITY (EDGE_MAX_SEGMENTS * SEG_SENSORS_35CM * SENSOR_UNIT)
+#define EDGE_SCRATCH_CAPACITY ((EDGE_PHYSICAL_CAPACITY < MAX_SENSORS_PER_EDGE) ? EDGE_PHYSICAL_CAPACITY : MAX_SENSORS_PER_EDGE)
 
 // 各边总点数（缓冲/上传/原始帧用，已含 SENSOR_UNIT）
 #define UP_SENSORS    (UP_SEGMENTS   * SEG_SENSOR_COUNT * SENSOR_UNIT)
@@ -243,8 +280,30 @@
 // 四周期匹配锁相：约222us窗口，噪声带宽约为单周期的1/4。
 // 同一批样本同时计算相邻正交频点，宽带开关尖刺在两个频点都有能量，
 // 真实18kHz调制光只在目标频点占优，据此做频域恒虚警门控。
+/* Bounded tracking scans with short coherent integration; weak tracked
+ * peaks keep the four-cycle window. All boards use the same protocol. */
+#define LOW_LATENCY_ENABLE     1
+#define FAST_DEMOD_CYCLES      2u
+/* 56 samples/period gives about 1MHz hardware sampling. The existing
+ * 24.5-cycle ADC2 aperture is retained (37 ADC clocks per conversion). */
+#define DEMOD_POINTS_PER_CYCLE (LOW_LATENCY_ENABLE ? 56u : DEMOD_SAMPLES)
+#define FAST_ROI_MIN_HALF      8u
+#define FAST_ROI_MAX_HALF      18u
+#define FAST_ROI_MIN_PEAK      12u
+#define FAST_ROI_KEEP_PEAK     8u   // 噪声自适应核心门限的下限；初次捕获更严格
+#define FAST_WING_MIN         3u   // 已确认区域保留弱翼部，不能单独触发有光
+#define FAST_ROI_MISS_FRAMES   2u   // 只保留扫描区域，缺失样本仍输出当前实测值
+#define FAST_WEAK_PEAK         80u
+#define FAST_SEARCH_CHANNELS   24u
+#define FAST_SCOUT_CHANNELS    6u
+#define FAST_CYCLE_TIMEOUT_US  16000u
+#define FAST_FULL_TIMEOUT_US   40000u
+#define FAST_FILTER_TAU_S      0.002f
 #define DEMOD_ADAPT_CYCLES   4
-#define DEMOD_ADAPT_SAMPLES  (DEMOD_SAMPLES * DEMOD_ADAPT_CYCLES)
+#if SENSOR_UNIT != 1 || SENSOR_PATH != SENSOR_PATH_TIA || !DEMOD_18K_ENABLE
+#error "Low latency profile requires one TIA amplitude per sensor and 18kHz demodulation"
+#endif
+#define DEMOD_ADAPT_SAMPLES  (DEMOD_POINTS_PER_CYCLE * DEMOD_ADAPT_CYCLES)
 #define DEMOD_SPECTRAL_GUARD_ENABLE 1
 #define DEMOD_SPECTRAL_GUARD_RATIO  1.20f
 
@@ -262,7 +321,7 @@
 #define NOISE_GATE_ABS          12
 
 // 主控整边鲁棒单峰滤波。CAN拼接完成后统一处理，UI看到的也是此结果。
-// 先用中位数/MAD估计暗噪声，再保留最强连续峰；同侧内外必须相互印证。
+// 中位数/MAD估计背景，优先当前可信光峰，远处新峰独立确认。
 #define WAVE_FILTER_ENABLE            1
 #define WAVE_NOISE_ABS                8u
 #define WAVE_NOISE_MAD_K              5u
@@ -277,6 +336,10 @@
 #define WAVE_MAX_SUPPORT_WIDTH        28u
 #define WAVE_CONFIRM_FRAMES           3u
 #define WAVE_TRACK_JUMP_SENSORS       10.0f
+#define WAVE_PENDING_GATE_SENSORS    3.0f
+#define WAVE_TRACK_MISS_FRAMES       3u
+#define WAVE_RELOCATE_SCORE_RATIO    4.0f
+#define WAVE_RELOCATE_PEAK_RATIO     2u
 // 单峰确认后只平滑同一空间支撑内的幅值；支撑外立即清零，因此不产生拖尾/双峰。
 // Q8=64即alpha=0.25，静止波形明显稳定，真实移动的新通道仍立即建立。
 #define WAVE_TEMPORAL_ALPHA_Q8        64u
@@ -299,6 +362,11 @@
 // 以及固件已经算好的质心、坐标和交点调试量。UI 只显示，不重算。
 // 不采集、不经 CAN/串口发送处理前副本。
 #define DEBUG_UI_STREAM        1
+/* Coordinates take priority over bounded-size background diagnostics.
+ * Waveforms and stage measurements are background snapshots only. */
+#define FAST_POSITION_ENABLE   1
+#define DIAGNOSTIC_PERIOD_MS   200u
+#define UART_DIAG_CHUNK_BYTES  32u
 
 #define SYNC_TIMEOUT_MS   300  // 从机等主机的同步帧（> 主机一轮周期）
 #define DATA_TIMEOUT_MS   100 // 全部板正常到齐会立即返回；100ms只作异常保护
@@ -433,6 +501,7 @@
 #define CENTROID_FLAT_MIN_CNT  5
 // 静止时保持连续跟踪；主峰移动超过约1个索引时，centroid.c立即重定中心。
 // TRACK_EMA只负责主峰附近的细小连续变化，不再承担大范围追赶。
+// Tracking center update
 #define CENTROID_TRACK_EMA     0.65f
 #define CENTROID_TRACK_JUMP    4.0f
 #define CENTROID_RECENTER_EXTRA 2.0f
@@ -504,15 +573,20 @@
 #define DIR_VAR_ALPHA                    0.05f
 // 位置 One Euro（仅对固件交叉点做轻量自适应平滑；速度单位 mm/s）
 #define KALMAN_MIN_CUTOFF        1.5f
-#define KALMAN_BETA              0.04f
+#define KALMAN_BETA              0.02f  // 以二维路程速度调节统一增益，兼顾跟随和转弯稳定
 #define KALMAN_D_CUTOFF          2.0f
 #define KALMAN_JUMP_MM           80.0f
 #define KALMAN_JUMP_MMPS         3000.0f
 #define KALMAN_GATE_MIN_MM       12.0f   // 仅较大异常做确认，避免拦截正常笔迹
 #define KALMAN_PENDING_MM        6.0f    // 连续两帧新位置相符才接受大跳变
 #define KALMAN_STILL_MM          0.35f   // 输出静止死区（不是定位精度承诺）
+#define OUTPUT_LOCK_SETTLE_S     0.20f   // 稳定观察后锁定最终输出；不修改各边质心
+#define OUTPUT_LOCK_RELEASE_MM   0.80f   // 多边同向累计位移超过此值才解除静止锁定
+#define OUTPUT_LOCK_CONFIRM_S    0.025f  // 多边运动连续确认，抑制单帧误解锁
+#define OUTPUT_LOCK_SINGLE_S     0.060f  // 只剩一条边时增加确认时间
 #define KALMAN_HOLD_SECONDS      0.20f   // 短暂丢帧保持，超时撤销有效状态
 #define KALMAN_MAX_SPEED_MMPS    1200.0f // 确认后位移仍限制每帧最大移动量
+#define KALMAN_RECOVERY_STEP_GAIN 1.5f  // 拒绝/保持后的追赶按实际运动速度逐帧释放
 
 // ==================== 分步耗时实测(仅主控) ====================
 // 1=启用 DWT 周期计时, 每 TIMING_REPORT_EVERY 帧串口打印一次; 测完改回 0, 代码被预处理剔除
